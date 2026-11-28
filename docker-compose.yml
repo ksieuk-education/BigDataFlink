@@ -1,0 +1,144 @@
+name: bigdataflink
+
+x-flink: &flink
+  build: .
+  image: bigdataflink-job:local
+  environment:
+    KAFKA_BOOTSTRAP: kafka:9092
+    PG_DSN: postgresql://lab:lab@postgres:5432/lab
+    FLINK_PROPERTIES: |
+      jobmanager.rpc.address: jobmanager
+      taskmanager.numberOfTaskSlots: 2
+      parallelism.default: 2
+      python.executable: /opt/pyflink/bin/python
+      python.client.executable: /opt/pyflink/bin/python
+      execution.checkpointing.storage: filesystem
+      execution.checkpointing.dir: file:///checkpoints
+      jobmanager.memory.process.size: 1024m
+      taskmanager.memory.process.size: 1728m
+      restart-strategy.type: fixed-delay
+      restart-strategy.fixed-delay.attempts: 20
+      restart-strategy.fixed-delay.delay: 3s
+  volumes:
+    - "checkpoints:/checkpoints"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab
+
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./sql/init:/docker-entrypoint-initdb.d:ro
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U lab -d lab"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - "kafka-data:/var/lib/kafka/data"
+
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1"
+      interval: 5s
+      timeout: 10s
+      retries: 60
+
+  topic-init:
+    image: apache/kafka:4.1.2
+
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - "/opt/kafka/bin/kafka-topics.sh"
+      - "--bootstrap-server"
+      - "kafka:9092"
+      - "--create"
+      - "--if-not-exists"
+      - "--topic"
+      - "sales"
+      - "--partitions"
+      - "3"
+      - "--replication-factor"
+      - "1"
+
+  jobmanager:
+    <<: *flink
+    command:
+      - standalone-job
+      - --job-classname
+      - org.apache.flink.client.python.PythonDriver
+      - --python
+      - /opt/flink/usrlib/sales_job.py
+
+    ports:
+      - "127.0.0.1:8081:8081"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/overview >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  taskmanager:
+    <<: *flink
+    command: taskmanager
+
+    depends_on:
+      jobmanager:
+        condition: service_started
+
+  producer:
+    build:
+      context: .
+      dockerfile: producer/Dockerfile
+    profiles:
+      - "jobs"
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      PG_DSN: postgresql://lab:lab@postgres:5432/lab
+    volumes:
+      - "./исходные данные:/data/mock:ro"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres-data:
+  kafka-data:
+  checkpoints:
